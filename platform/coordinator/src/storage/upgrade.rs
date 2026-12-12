@@ -1,6 +1,30 @@
 //! One durable rolling-upgrade owner, fenced by the normal Coordinator header CAS.
 use super::*;
 
+// Clones of one fenced Session share this index. Only save_upgrade_with_result
+// can change the task phase or operations. Scoped node acknowledgements and
+// node retirement only update node bindings.
+pub(super) struct RecoveryOwners {
+    transport: u64,
+    ids: Arc<BTreeSet<String>>,
+}
+
+impl RecoveryOwners {
+    fn new(transport: u64, task: Option<&UpgradeTask>) -> Self {
+        let ids = task
+            .filter(|task| task.active())
+            .into_iter()
+            .flat_map(|task| task.operations.values())
+            .filter(|op| !op.settled())
+            .map(|op| op.environment_id.clone())
+            .collect();
+        Self {
+            transport,
+            ids: Arc::new(ids),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpgradeNode {
@@ -354,6 +378,36 @@ impl Session {
             .is_some_and(|receipt| {
                 receipt.environment_id == id && receipt.generation >= minimum_generation
             }))
+    }
+
+    pub(crate) async fn recovery_upgrade_owners(
+        &self,
+        pending: bool,
+    ) -> Result<Option<Arc<BTreeSet<String>>>> {
+        // Keep the epoch check even on an empty round. A candidate arriving
+        // after an empty check waits until the next round.
+        let [header] = self.store.fields([HEADER.into()]).await?;
+        self.header(&header)?;
+        if !pending {
+            return Ok(None);
+        }
+        let Ok(mut cache) = self.recovery_owners.try_lock() else {
+            // An upgrade commit or rebuild is in flight. Defer candidate
+            // admission without blocking the scheduler drive.
+            return Ok(None);
+        };
+        let transport = self.transport_generation();
+        if let Some(current) = cache
+            .as_ref()
+            .filter(|current| current.transport == transport)
+        {
+            return Ok(Some(current.ids.clone()));
+        }
+        let task = self.upgrade_task().await?;
+        let owners = RecoveryOwners::new(transport, task.as_ref());
+        let ids = owners.ids.clone();
+        *cache = Some(owners);
+        Ok(Some(ids))
     }
 
     pub async fn upgrade_task(&self) -> Result<Option<UpgradeTask>> {
@@ -882,14 +936,21 @@ impl Session {
                 .checked_add(1)
                 .ok_or(Error::Conflict)?;
             raw.as_deref().ok_or(Error::Conflict)?;
+            let encoded = encode(&task)?;
+            let owners = RecoveryOwners::new(self.transport_generation(), Some(&task));
+            // Invalidate before sending. Cancellation or a lost reply must
+            // leave the next reader to consult the authoritative task.
+            let mut cache = self.recovery_owners.lock().await;
+            *cache = None;
             if Box::pin(self.store.object_cas_checked(
                 &header,
-                Some((UPGRADE, value.as_deref(), encode(&task)?)),
+                Some((UPGRADE, value.as_deref(), encoded)),
                 None,
                 &checks,
             ))
             .await?
             {
+                *cache = Some(owners);
                 return Ok(task);
             }
         }

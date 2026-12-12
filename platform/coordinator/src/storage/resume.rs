@@ -56,7 +56,7 @@ impl Session {
                 retired.failure = None;
             }
         }
-        self.commit(retired).await
+        self.commit_expected_retirement(retired, expected).await
     }
     /// Record ordinary wake demand. Upgrade-aware RPC callers use admission
     /// directly so a read-only migration fence can wait within their deadline.

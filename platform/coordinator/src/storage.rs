@@ -9,7 +9,8 @@ pub(crate) use publication::{CreateIdentity, CreateInspection};
 mod transport;
 pub use claims::{ClaimOutcome, LocalClaim};
 mod artifacts;
-pub(crate) use artifacts::{artifact_key, record_artifacts};
+
+pub(crate) use artifacts::artifact_key;
 pub use artifacts::{ArtifactDeletionGuard, ArtifactReferenceStatus};
 mod business_summary;
 mod collection;
@@ -18,7 +19,9 @@ mod credentials;
 mod failure;
 pub use failure::NodeFailure;
 pub(crate) mod inspection;
+mod maintenance;
 mod membership;
+pub(crate) use maintenance::Work as MaintenanceWork;
 mod node_retirement;
 mod observability;
 use observability::CounterUpdate;
@@ -78,7 +81,7 @@ else
   redis.call('HSET', KEYS[1], 'header', ARGV[2])
   environment_put(ARGV[3], ARGV[4])
 end
-for i = 5, #ARGV, 2 do redis.call('HSET', KEYS[2], ARGV[i], ARGV[i+1]) end
+for i = 5, #ARGV, 2 do maintenance_put(KEYS[2], ARGV[i], ARGV[i+1]) end
 return 1
 "#;
 const RETIRE_FIELDS: &str = r#"
@@ -105,7 +108,7 @@ redis.call('HDEL',KEYS[3],facts[1])
 environment_remove(ARGV[3])
 if ARGV[8] ~= '' then
   redis.call('HSET',KEYS[1],'header',ARGV[9])
-  if ARGV[10] ~= '' then redis.call('HDEL',KEYS[5],ARGV[10]) end
+  if ARGV[10] ~= '' then maintenance_remove(KEYS[5],ARGV[10]) end
 end
 local cursor=12
 for _=1,tonumber(ARGV[11]) do
@@ -114,7 +117,7 @@ for _=1,tonumber(ARGV[11]) do
   cursor=cursor+2
 end
 if ARGV[cursor] ~= '' then
-  redis.call('HSET',KEYS[6],ARGV[cursor],ARGV[cursor+1])
+  maintenance_put(KEYS[6],ARGV[cursor],ARGV[cursor+1])
 end
 return 1
 "#;
@@ -320,6 +323,7 @@ pub struct StoredEnvironment {
 pub struct CommittedEnvironment {
     pub result: EnvironmentRecord,
     pub stored: Option<StoredEnvironment>,
+    pub(crate) replayed_deletion: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1009,7 +1013,7 @@ impl RedisStore {
             String::new()
         };
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(format!("{}{}{}",membership::LUA,business_summary::APPLY,r#"
+        cmd.arg(format!("{}{}{}{}",maintenance::LUA,membership::LUA,business_summary::APPLY,r#"
             if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
             local old = redis.call('HGET',KEYS[1],ARGV[2])
             if ARGV[3] == '' then if old then return 0 end
@@ -1028,8 +1032,8 @@ impl RedisStore {
             if facts[1] ~= '' then redis.call('HSET',KEYS[3],facts[1],facts[3]) end
             if ARGV[5] ~= '' then redis.call('HSET',KEYS[1],'node-session:' .. string.sub(ARGV[2],6),ARGV[5]) end
             if ARGV[6] ~= '' then redis.call('HINCRBY',KEYS[1],ARGV[6],1) end
-            for i=11,#ARGV-2,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
-            if ARGV[#ARGV-1] ~= '' then redis.call('HSET',KEYS[4],ARGV[#ARGV-1],ARGV[#ARGV]) end
+            for i=11,#ARGV-2,2 do maintenance_put(KEYS[2],ARGV[i],ARGV[i+1]) end
+            if ARGV[#ARGV-1] ~= '' then maintenance_put(KEYS[4],ARGV[#ARGV-1],ARGV[#ARGV]) end
             return 1
         "#)).arg(4).arg(&self.key).arg(format!("{}:artifacts", self.key)).arg(format!("{}:business", self.key)).arg(format!("{}:checkpoint-cleanups", self.key))
             .arg(header.epoch.to_string()).arg(name).arg(old.unwrap_or("")).arg(next).arg(node_session).arg(counter_to_advance)
@@ -1104,7 +1108,8 @@ impl RedisStore {
         let field = format!("environment:{}", receipt.environment_id);
         let mut cmd = redis::cmd("EVAL");
         cmd.arg(format!(
-            "{}{}{}",
+            "{}{}{}{}",
+            maintenance::LUA,
             membership::LUA,
             business_summary::APPLY,
             RETIRE_ENVIRONMENT
@@ -1255,6 +1260,7 @@ impl RedisStore {
                         self.connection.transport_generation.load(Ordering::Acquire),
                         raw.is_empty(),
                     )),
+                    recovery_owners: Default::default(),
                     inspection: Arc::new(inspection::InspectionCache::new(
                         self.connection.transport_generation.clone(),
                     )),
@@ -1270,6 +1276,7 @@ impl RedisStore {
                 let active = self.raw().await?;
                 session.header(&active.get(HEADER).cloned())?;
                 session.rebuild_node_members(&active).await?;
+                session.rebuild_maintenance_indexes().await?;
                 self.seed_publication(h.epoch, snapshot(&active)?, active.get(HEADER).cloned());
                 session.compact_retired_counters(&active).await?;
                 if !raw.is_empty() && session.seed_create_receipts().await.is_err() {
@@ -1401,6 +1408,7 @@ pub struct Session {
     epoch: u64,
     create_receipts: Arc<create_receipts::ReceiptHints>,
     inspection: Arc<inspection::InspectionCache>,
+    recovery_owners: Arc<Mutex<Option<upgrade::RecoveryOwners>>>,
     generations: Arc<AtomicU64>,
     legacy_checkpoint_proofs: LegacyCheckpointProofs,
 }
@@ -2434,7 +2442,7 @@ impl Session {
         cleanup_artifacts: &[adx_core::CheckpointArtifact],
     ) -> Result<EnvironmentRecord> {
         Ok(self
-            .commit_releasing_with_cleanup_state(result, "", &[], cleanup_artifacts)
+            .commit_releasing_with_cleanup_state(result, "", &[], cleanup_artifacts, None)
             .await?
             .result)
     }
@@ -2468,16 +2476,30 @@ impl Session {
         session: &str,
         stopped: &[String],
     ) -> Result<CommittedEnvironment> {
-        self.commit_releasing_with_cleanup_state(result, session, stopped, &[])
+        self.commit_releasing_with_cleanup_state(result, session, stopped, &[], None)
             .await
     }
 
+    async fn commit_expected_retirement(
+        &self,
+        result: EnvironmentRecord,
+        expected: &StoredEnvironment,
+    ) -> Result<EnvironmentRecord> {
+        Ok(self
+            .commit_releasing_with_cleanup_state(result, "", &[], &[], Some(expected))
+            .await?
+            .result)
+    }
+
+    // Keep the existing commit future's call depth: an extra async adapter here
+    // can overflow the default debug test stack during repeated recovery.
     pub(crate) async fn commit_releasing_with_cleanup_state(
         &self,
         result: EnvironmentRecord,
         session: &str,
         stopped: &[String],
         cleanup_artifacts: &[adx_core::CheckpointArtifact],
+        expected_retirement: Option<&StoredEnvironment>,
     ) -> Result<CommittedEnvironment> {
         if !cleanup_artifacts.is_empty() && result.state != EnvironmentState::Deleted {
             return Err(Error::Invalid("cleanup artifacts require Deleted".into()));
@@ -2571,6 +2593,7 @@ impl Session {
                             Ok(CommittedEnvironment {
                                 result,
                                 stored: None,
+                                replayed_deletion: true,
                             })
                         }
                         Some(_) => Err(Error::Conflict),
@@ -2580,6 +2603,12 @@ impl Session {
                 return Err(Error::NotFound);
             };
             let mut stored_environment: StoredEnvironment = decode(environment_value)?;
+            // A resume intent or checkpoint renewal can preserve the result
+            // revision. Candidate retirement must compare the full record on
+            // every CAS retry, not just the final Deleted result revision.
+            if expected_retirement.is_some_and(|expected| expected != &stored_environment) {
+                return Err(Error::Conflict);
+            }
             let next = next_result(&stored_environment, &result);
             if from_cache && !matches!(next, Ok(true)) {
                 continue;
@@ -2592,6 +2621,7 @@ impl Session {
                 return Ok(CommittedEnvironment {
                     result,
                     stored: Some(stored_environment),
+                    replayed_deletion: false,
                 });
             }
             let catalog = if volumes::has_volumes(&result.spec) {
@@ -2711,7 +2741,11 @@ impl Session {
                 stored_environment.log_observation_change(previous_observation.as_ref());
                 let stored =
                     (result.state != EnvironmentState::Deleted).then_some(stored_environment);
-                return Ok(CommittedEnvironment { result, stored });
+                return Ok(CommittedEnvironment {
+                    result,
+                    stored,
+                    replayed_deletion: false,
+                });
             }
         }
         Err(Error::Unavailable(

@@ -241,8 +241,8 @@ impl Session {
         request: &str,
         node_session: &str,
     ) -> Result<EnvironmentRecord> {
-        self.publish_initial_requests(record, &[request.to_owned()], node_session)
-            .await
+        // Keep the nested publication and replay state off the caller's stack.
+        Box::pin(self.publish_initial_requests(record, &[request.to_owned()], node_session)).await
     }
 
     pub(crate) async fn publish_initial_requests(
@@ -335,6 +335,11 @@ impl Session {
         let attaches_artifacts = record.checkpoint.is_some()
             || record.snapshot_source.is_some()
             || !record.execution_artifacts.is_empty();
+        let _volumes = if volumes::has_volumes(&record.spec) {
+            Some(Box::pin(self.volume_publication(&record.spec)).await?)
+        } else {
+            None
+        };
         let _access = self
             .store
             .lock_artifacts(&artifacts::record_references(&record))?;
@@ -453,7 +458,7 @@ impl Session {
                     None
                 };
             let mut command = redis::cmd("EVAL");
-            command.arg(format!("{}{}{}", membership::LUA, business_summary::APPLY, r#"
+            command.arg(format!("{}{}{}{}", maintenance::LUA, membership::LUA, business_summary::APPLY, r#"
                 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return {-1,''} end
                 local function aliases(value)
                     for i=6,#KEYS do
@@ -483,14 +488,14 @@ impl Session {
                 if #family ~= 0 and (redis.call('HGET',KEYS[5],family[1]) or '') ~= family[2] then return {0,''} end
                 business_apply(KEYS[3],facts)
                 redis.call('HSET',KEYS[3],facts[1],facts[3])
-                if #family ~= 0 then redis.call('HSET',KEYS[5],family[1],family[3]) end
+                if #family ~= 0 then maintenance_put(KEYS[5],family[1],family[3]) end
                 environment_put(ARGV[2],ARGV[4])
                 redis.call('HINCRBY',KEYS[1],'node-ownership:' .. string.sub(ARGV[8],14),1)
                 aliases(ARGV[4])
                 local cursor=14
                 for _=1,tonumber(ARGV[13]) do redis.call('HSET',KEYS[4],ARGV[cursor],ARGV[cursor+1]); cursor=cursor+2 end
                 if ARGV[11] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[12]) end
-                for i=cursor,#ARGV,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
+                for i=cursor,#ARGV,2 do maintenance_put(KEYS[2],ARGV[i],ARGV[i+1]) end
                 return {1,ARGV[4]}
             "#)).arg(5 + request_keys.len()).arg(&self.store.key)
                 .arg(format!("{}:artifacts", self.store.key))

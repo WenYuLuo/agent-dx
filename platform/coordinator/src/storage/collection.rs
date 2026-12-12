@@ -65,6 +65,6 @@ impl Session {
         deleted.runtime.ip = None;
         deleted.checkpoint = None;
         deleted.last_operation = None;
-        self.commit(deleted).await
+        self.commit_expected_retirement(deleted, expected).await
     }
 }
